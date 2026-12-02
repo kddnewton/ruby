@@ -2232,6 +2232,10 @@ class TestRegexp < Test::Unit::TestCase
     EnvUtil.suppress_warning do
       assert_nothing_raised { eval("a = 1; /\#{ a }/; a") }
       assert_nothing_raised { eval("a = 1; /\#{ a }/o; a") }
+      assert_raise(SyntaxError) { eval(%q!/#{'\c'}A/; nil!) }
+      assert_raise(SyntaxError) { eval(%q![/#{'\c'}A/]; nil!) }
+      assert_raise(SyntaxError) { eval(%q![*[], re: /#{'\c'}A/]; nil!) }
+      assert_raise(SyntaxError) { eval(%q!{re: /#{'\c'}/o}; nil!) }
     end
   end
 
@@ -2240,6 +2244,77 @@ class TestRegexp < Test::Unit::TestCase
     assert_raise(SyntaxError, bug2547) do
       assert_warning(/ignored/) {eval('/#{"\\\\"}y/')}
     end
+  end
+
+  def test_regexp_escape_across_pending_heredoc
+    prefix = "B"
+    assert_equal("\\u{\n41}", eval("[<<H, /\\u{\nH\n41}/].last").source)
+    assert_equal("#{prefix}\\u{\n41}", eval("[<<H, /\#{prefix}\\u{\nH\n41}/].last").source)
+    assert_equal("\\u{\n41}", eval("[<<H, /\#{'\\u{\nH\n41}'}/].last").source)
+    assert_match(eval("[<<H, /# \\u{!\nH\nA/x].last"), "A")
+    assert_raise(SyntaxError) { eval("[<<H, /\\u{\nH\n\#{prefix}41}/].last") }
+    assert_raise(SyntaxError) { eval(%q!/#{'\u{'}#{'41}'}/!) }
+    assert_raise(SyntaxError) { eval(%q!/#{'\c'}A/!) }
+  end
+
+  def test_regexp_encoding_across_pending_heredoc
+    assert_equal(Encoding::Windows_31J, eval("[<<H, /\\u{\nH\n41}/s].last").encoding)
+    assert_equal(Encoding::EUC_JP, eval("[<<H, /B\#{'\\u{\nH\n41}'}/e].last").encoding)
+    %w[e eo].each do |options|
+      assert_equal(Encoding::UTF_8, eval("# encoding: UTF-8\n[<<H, /\#{'\\u{\nH\n41}'}/#{options}].last").encoding)
+    end
+
+    source = "[<<H, /\#{'B'}\\xFF\nH\nA/"
+    assert_equal(Encoding::BINARY, eval("# encoding: UTF-8\n#{source}n].last").encoding)
+    assert_equal(Encoding::BINARY, eval("# encoding: US-ASCII\n#{source}].last").encoding)
+  end
+
+  def test_literal_string_fragments_in_a_dynamic_regexp
+    prefix = "X"
+    source = "[<<H, /\#{'B\nH\nA'}\#{prefix}/e].last"
+    regexp = eval(source)
+    assert_equal("B\nAX", regexp.source)
+    assert_equal(Encoding::EUC_JP, regexp.encoding)
+    assert_equal(Encoding::Windows_31J, /#{'B' 'A'}#{prefix}/s.encoding)
+
+    source = "# encoding: EUC-JP\n" + '/#{"A#{"\u{e9}"}"}/'
+    assert_equal(Encoding::UTF_8, eval(source).encoding)
+
+    # A leading semicolon makes the string a runtime interpolation.
+    assert_equal(prefix.encoding, /#{; 'B'}#{prefix}/s.encoding)
+
+    # Dedenting folds the literal interpolation into the heredoc text.
+    assert_equal(Encoding::Windows_31J, eval(<<~'RUBY').encoding)
+      /#{<<~H}#{prefix}/s
+        A#{'B'}
+      H
+    RUBY
+  end
+
+  def test_begin_in_regexp_interpolation
+    literal = -> { /#{begin begin "A" end end}/o }
+    assert_equal("A", literal.call.source)
+    assert_same(literal.call, literal.call)
+
+    value = "X"
+    assert_equal(Encoding::Windows_31J, /#{begin 'A' end}#{value}/s.encoding)
+    calls = 0
+    dynamic = -> { /#{begin 'A' ensure calls += 1 end}/e }
+    assert_not_same(dynamic.call, dynamic.call)
+    assert_equal(2, calls)
+  end
+
+  def test_regexp_options_on_a_single_interpolated_literal
+    source = "# encoding: UTF-8\n"
+    %w[e eo].each do |options|
+      assert_equal(Encoding::UTF_8, eval(source + '/#{begin "A" end}/' + options).encoding)
+      assert_match(eval(source + '/#{begin "\u00e9" end}/' + options), "\u00e9")
+    end
+    assert_raise(SyntaxError) { eval(source + '/#{begin "\u00e9" end}/n') }
+    assert_raise(SyntaxError) { eval(source + '/#{begin "\u00e9" end}A/e') }
+    assert_match(eval(%q!/#{begin '# \c' end}/x!), "")
+    assert_raise(SyntaxError) { eval(%q!/#{begin '# \c' end}A/x!) }
+    assert_equal(Encoding::US_ASCII, eval("# encoding: US-ASCII\n" + %q!/#{begin '\xFF' end}/e!).encoding)
   end
 
   def test_dup_warn
